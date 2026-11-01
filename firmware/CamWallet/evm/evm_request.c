@@ -2,6 +2,16 @@
 #include <string.h>
 
 typedef struct { const uint8_t *p; size_t left; } cursor_t;
+const char *evm_chain_name(uint64_t chain_id)
+{
+    switch (chain_id) {
+    case 1: return "Ethereum MAINNET";
+    case 11155111: return "Sepolia TESTNET";
+    case 8453: return "Base MAINNET";
+    case 84532: return "Base Sepolia TESTNET";
+    default: return NULL;
+    }
+}
 
 /* Definite-length, minimally encoded CBOR. No recursion or allocation. */
 static bool head(cursor_t *c, unsigned major, uint64_t *value)
@@ -122,10 +132,22 @@ static const char *transaction(const uint8_t *bytes, size_t size, evm_request_t 
     if (fields[5].list || fields[5].size != 20) return "EVM TRANSFER ONLY";
     if (fields[6].list || fields[6].size > 32 || (fields[6].size && fields[6].data[0] == 0))
         return "EVM INVALID VALUE";
-    if (fields[7].list || fields[7].size || !fields[8].list || fields[8].size)
+    if (fields[7].list || !fields[8].list || fields[8].size)
         return "EVM DATA UNSUPPORTED";
     memcpy(out->to, fields[5].data, 20);
     memcpy(out->value + 32 - fields[6].size, fields[6].data, fields[6].size);
+    if (fields[7].size) {
+        static const uint8_t selector[] = {0xa9, 0x05, 0x9c, 0xbb};
+        static const uint8_t padding[12] = {0};
+        const uint8_t *data = fields[7].data;
+        if (!evm_chain_name(chain) || fields[6].size || fields[7].size != 68
+            || memcmp(data, selector, 4) || memcmp(data + 4, padding, 12))
+            return "EVM TRANSFER ONLY";
+        out->erc20 = true;
+        memcpy(out->contract, out->to, 20);
+        memcpy(out->to, data + 16, 20);
+        memcpy(out->value, data + 36, 32);
+    }
     uint64_t fee = out->max_fee_per_gas;
     for (unsigned i = 0; i < 8; ++i) { out->max_total_fee[31 - i] = (uint8_t)fee; fee >>= 8; }
     uint64_t carry = 0;

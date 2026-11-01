@@ -53,6 +53,8 @@ add_subdirectory(crypto)
 
 add_executable(CamWallet
         CamWallet.c
+        crypto/seed_store.c
+        crypto/seed_record.c
         drivers/lcd.c
         drivers/camera.c
         drivers/touch.c
@@ -73,6 +75,14 @@ pico_set_program_version(CamWallet "0.1")
 # keeping the heap and stack in separate, non-overlapping linker regions.
 target_compile_definitions(CamWallet PRIVATE PICO_STACK_SIZE=0x8000)
 pico_set_linker_script_var(CamWallet RAM_LENGTH 0x78000)
+# Restrict the linker only. pico_override_flash_size also changes the SDK's
+# hardware bounds: then saving at 0xff000 would hard-assert and halt.
+set(CAMWALLET_FLASH_LAYOUT "${CMAKE_CURRENT_BINARY_DIR}/wallet_flash_layout")
+file(MAKE_DIRECTORY "${CAMWALLET_FLASH_LAYOUT}")
+file(WRITE "${CAMWALLET_FLASH_LAYOUT}/pico_flash_region.ld"
+    "FLASH(rx) : ORIGIN = 0x10000000, LENGTH = 0xff000\n")
+pico_add_linker_script_override_path(CamWallet "${CAMWALLET_FLASH_LAYOUT}"
+    FILES pico_flash_region.ld)
 pico_set_linker_script_var(CamWallet SCRATCH_Y_ORIGIN 0x20078000)
 pico_set_linker_script_var(CamWallet SCRATCH_Y_LENGTH 0x8000)
 
@@ -88,6 +98,7 @@ target_link_libraries(CamWallet
         camwallet_wallet
         pico_rand
         pico_stdlib
+        hardware_flash
         hardware_spi
         hardware_i2c
         hardware_pwm
@@ -101,3 +112,44 @@ target_include_directories(CamWallet PRIVATE
 )
 
 pico_add_extra_outputs(CamWallet)
+
+# One build entry point and output tree. Tests run on the development computer,
+# so compile them with native GCC/Clang rather than the Pico ARM toolchain.
+option(CAMWALLET_BUILD_TESTS "Build host wallet tests with the firmware" ON)
+if(CAMWALLET_BUILD_TESTS)
+    include(ExternalProject)
+    enable_testing()
+    find_program(CAMWALLET_HOST_CC NAMES gcc clang NO_CMAKE_FIND_ROOT_PATH)
+    find_program(CAMWALLET_HOST_NINJA NAMES ninja ninja-build NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT CAMWALLET_HOST_CC OR NOT CAMWALLET_HOST_NINJA)
+        message(FATAL_ERROR "Host tests require native GCC/Clang and Ninja; set CAMWALLET_HOST_CC/CAMWALLET_HOST_NINJA, or disable CAMWALLET_BUILD_TESTS for firmware-only builds.")
+    endif()
+    set(CAMWALLET_TEST_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/tests")
+    ExternalProject_Add(camwallet_host_tests
+        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+        BINARY_DIR "${CAMWALLET_TEST_BINARY_DIR}"
+        PREFIX "${CMAKE_CURRENT_BINARY_DIR}/host-tests-cmake"
+        CMAKE_GENERATOR Ninja
+        CMAKE_ARGS
+            "-DCMAKE_C_COMPILER:FILEPATH=${CAMWALLET_HOST_CC}"
+            "-DCMAKE_MAKE_PROGRAM:FILEPATH=${CAMWALLET_HOST_NINJA}"
+            "-DCMAKE_BUILD_TYPE:STRING=Debug"
+        BUILD_ALWAYS TRUE
+        INSTALL_COMMAND "")
+    if(CMAKE_HOST_WIN32)
+        set(CAMWALLET_HOST_EXE_SUFFIX ".exe")
+    else()
+        set(CAMWALLET_HOST_EXE_SUFFIX "")
+    endif()
+    foreach(test_name wallet seed_record scan_preview evm_review)
+        add_test(NAME ${test_name}
+            COMMAND "${CAMWALLET_TEST_BINARY_DIR}/${test_name}_test${CAMWALLET_HOST_EXE_SUFFIX}")
+    endforeach()
+    add_test(NAME flash_layout COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_flash_layout.py" "${CMAKE_CURRENT_BINARY_DIR}")
+    add_custom_target(check
+        COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        DEPENDS CamWallet camwallet_host_tests
+        USES_TERMINAL)
+endif()

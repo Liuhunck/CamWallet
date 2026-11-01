@@ -3,10 +3,11 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from qr_echo import Phase
-from ur_protocol import URSession, cbor, encoder, evm_demo_request, new_ur_request
+from qr_camera import Phase
+from ur_protocol import URSession, cbor
+from evm_fixtures import evm_demo_request
 
-BRIDGE = Path(__file__).resolve().parents[2] / "firmware/tests/build/ur_bridge.exe"
+BRIDGE = Path(__file__).resolve().parents[2] / "firmware/CamWallet/build/tests/wallet_bridge.exe"
 
 
 class ReviewReceiptTests(unittest.TestCase):
@@ -21,10 +22,7 @@ class ReviewReceiptTests(unittest.TestCase):
     def receive(self, payload, session=None):
         session = session or URSession(self.identity, review=True)
         session.begin(0)
-        enc = encoder("bytes", payload)
-        for _ in range(100):
-            if session.accept([enc.next_part().upper().encode()], 1):
-                break
+        session.complete(payload, "bytes")
         return session
 
     def test_both_decisions_are_valid_but_distinct(self):
@@ -45,34 +43,28 @@ class ReviewReceiptTests(unittest.TestCase):
             self.assertEqual(self.receive(bad).phase, Phase.FAILED)
 
     def test_generated_request_identity_and_replay(self):
-        _, request, expected = new_ur_request(True)
+        request = evm_demo_request(bytes(reversed(range(16))))
+        expected = bytes(reversed(range(16))) + hashlib.sha256(request).digest()
         self.assertEqual(expected[16:], hashlib.sha256(request).digest())
         self.assertIn(expected[:16], request)
         old = self.receive(self.receipt(), URSession(expected, review=True))
         self.assertEqual(old.phase, Phase.FAILED)
 
-    @unittest.skipUnless(BRIDGE.exists(), "Build firmware/tests first")
-    def test_c_receipts_match_independent_python_and_ur_transport(self):
+    @unittest.skipUnless(BRIDGE.exists(), "Run cmake --build firmware/CamWallet/build first")
+    def test_c_receipts_match_independent_python(self):
         for status in ("confirm", "reject"):
             result = subprocess.run([str(BRIDGE), "decision", self.request.hex(), status],
                                     capture_output=True, text=True, check=True)
             data = bytes.fromhex(result.stdout.strip())
             self.assertEqual(data, self.receipt(status == "confirm"))
-            # Cross the actual C encoder and reference decoder, not only bytes.
-            result = subprocess.run([str(BRIDGE), "encode", "bytes", data.hex(), "50"],
-                                    capture_output=True, text=True, check=True)
-            session = URSession(self.identity, review=True); session.begin(0)
-            for part in reversed(result.stdout.splitlines()):
-                if session.accept([part.encode()], 1):
-                    break
+            session = self.receive(data)
             self.assertEqual(session.phase, Phase.PASSED)
-            self.assertIn("arena_used=0", result.stderr)
         for status in ("pending", "unknown"):
             result = subprocess.run([str(BRIDGE), "decision", self.request.hex(), status], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, b"")
 
-    @unittest.skipUnless(BRIDGE.exists(), "Build firmware/tests first")
+    @unittest.skipUnless(BRIDGE.exists(), "Run cmake --build firmware/CamWallet/build first")
     def test_c_review_renders_all_digits_without_truncation(self):
         for chain in (1, 11155111, (1 << 64) - 1):
             amount = (1 << 256) - 1

@@ -14,10 +14,10 @@
 #include "evm_request.h"
 #include "ui/evm_review.h"
 #include "wallet.h"
+#include "crypto/seed_store.h"
 #include "memzero.h"
 
-#define QR_ECHO_HOLD_SECONDS 30u
-#define UR_ECHO_HOLD_SECONDS 60u
+#define SIGNATURE_HOLD_SECONDS 60u
 #define UR_FRAME_MS 400u
 
 _Static_assert(CAMERA_WIDTH == LCD_WIDTH && CAMERA_HEIGHT == LCD_HEIGHT,
@@ -29,10 +29,6 @@ _Static_assert(CAMERA_WIDTH == LCD_WIDTH && CAMERA_HEIGHT == LCD_HEIGHT,
 static _Alignas(4) uint8_t camera_frames[2][CAMERA_FRAME_BYTES];
 static qr_payload_t received_payload;
 static qr_symbol_t response_symbol;
-static qr_payload_t last_payload;
-static bool have_last_payload;
-static uint64_t last_received_at;
-static uint64_t next_result_report;
 static cw_ur_message_t ur_message;
 static evm_request_t evm_request;
 static bool touch_ready;
@@ -54,44 +50,72 @@ static int account_button(void)
     }
 }
 
+static void account_progress(const char *stage)
+{
+    lcd_fill_rect(0, 100, LCD_WIDTH, 60, LCD_BLACK);
+    lcd_draw_text(10, 100, stage, 1, LCD_WHITE, LCD_BLACK);
+    printf("[Wallet] stage=%s time_ms=%llu\n", stage,
+           (unsigned long long)(time_us_64() / 1000u));
+    /* Give USB a chance to flush before a synchronous operation / flash write. */
+    stdio_flush();
+}
+
 static void setup_test_account(void)
 {
     if (!touch_ready) return;
+    uint8_t seed[64], blind[32], account[20];
+    int stored = seed_store_load(seed);
     lcd_clear(LCD_BLACK);
-    lcd_draw_text(10, 20, "SEPOLIA TEST WALLET", 1, LCD_WHITE, LCD_BLACK);
+    if (stored < 0) {
+        lcd_draw_text(10, 80, "ACCOUNT DATA ERROR", 1, LCD_RED, LCD_BLACK);
+        lcd_draw_text(10, 112, "ACCOUNT NOT REPLACED", 1, LCD_WHITE, LCD_BLACK);
+        return;
+    }
+    if (!stored) {
+    lcd_draw_text(10, 20, "CAMWALLET ACCOUNT", 1, LCD_WHITE, LCD_BLACK);
     lcd_draw_text(10, 80, "CREATE NEW ACCOUNT", 1, LCD_WHITE, LCD_BLACK);
-    lcd_draw_text(10, 112, "RAM ONLY", 1, LCD_WHITE, LCD_BLACK);
-    lcd_draw_text(10, 144, "RESET LOSES ACCOUNT", 1, LCD_RED, LCD_BLACK);
-    lcd_draw_text(10, 200, "TEST ONLY: NO KEY", 1, LCD_WHITE, LCD_BLACK);
+    lcd_draw_text(10, 112, "SAVE ON DEVICE", 1, LCD_WHITE, LCD_BLACK);
+    lcd_draw_text(10, 144, "FLASH: UNENCRYPTED", 1, LCD_RED, LCD_BLACK);
     lcd_fill_rect(4, 270, 108, 46, 0x39e7);
-    lcd_draw_text(8, 285, "TEST ONLY", 1, LCD_WHITE, 0x39e7);
+    lcd_draw_text(8, 285, "WAIT", 1, LCD_WHITE, 0x39e7);
     lcd_fill_rect(128, 270, 108, 46, 0x0320);
     lcd_draw_text(149, 285, "CREATE", 1, LCD_WHITE, 0x0320);
-    if (account_button() != 1) return;
+    int choice;
+    do { choice = account_button(); } while (choice == 0);
+    if (choice < 0) return;
     lcd_clear(LCD_BLACK);
-    lcd_draw_text(10, 100, "CREATING ACCOUNT...", 1, LCD_WHITE, LCD_BLACK);
-    uint8_t seed[64], blind[32], account[20];
+    account_progress("1/4 RANDOM SEED");
     /* SDK 2.3.1 mixes RP2350 TRNG into its PRNG. This prototype is restricted
-     * to Sepolia; entropy qualification and persistent key storage are future work. */
+     * to known EVM networks; production entropy qualification is future work. */
     for (unsigned i = 0; i < sizeof(seed); i += 8) {
         uint64_t random = get_rand_64(); memcpy(seed + i, &random, 8);
     }
+    }
+    account_progress("2/4 RANDOM BLINDING");
     for (unsigned i = 0; i < sizeof(blind); i += 8) {
         uint64_t random = get_rand_64(); memcpy(blind + i, &random, 8);
     }
+    account_progress("3/4 DERIVE ACCOUNT");
     signing_account = wallet_create(seed, sizeof(seed), blind);
+    if (signing_account && !stored) {
+        account_progress("4/4 SAVE ACCOUNT");
+        if (!seed_store_save(seed)) {
+            wallet_clear(); signing_account = false;
+        }
+    }
     memzero(seed, sizeof(seed)); memzero(blind, sizeof(blind));
     if (!signing_account || !wallet_address(account)) {
         lcd_draw_text(10, 150, "CREATE FAILED", 1, LCD_RED, LCD_BLACK);
         printf("[Wallet] create failed; signing disabled\n"); sleep_ms(3000); return;
     }
+    account_progress("ACCOUNT READY");
     char text[43] = "0x"; evm_hex(account, sizeof(account), text + 2);
     qr_payload_t address_payload = {.length = 42};
     memcpy(address_payload.bytes, text, 42);
-    printf("[Wallet] SEPOLIA address=%s path=m/44'/60'/0'/0/0; RAM ONLY, reset loses key\n", text);
+    printf("[Wallet] EVM address=%s path=m/44'/60'/0'/0/0; persistent test account\n", text);
     if (qr_encode_payload(&address_payload, &response_symbol)
         && qr_render_rgb565_be(&response_symbol, camera_frames[0], CAMERA_FRAME_BYTES, LCD_WIDTH, LCD_HEIGHT)) {
-        scan_preview_compose(camera_frames[0], CAMERA_FRAME_BYTES, "SEPOLIA ADDRESS", "TAP BOTTOM TO SCAN");
+        scan_preview_compose(camera_frames[0], CAMERA_FRAME_BYTES, "EVM ADDRESS", "TAP BOTTOM TO SCAN");
         lcd_display_rgb565_be(camera_frames[0], CAMERA_FRAME_BYTES);
         if (account_button() < 0) { wallet_clear(); signing_account = false; }
     } else { wallet_clear(); signing_account = false; }
@@ -130,91 +154,10 @@ static void log_scan_info(qr_scan_status_t status, const qr_scan_info_t *info)
            info->mirrored_error != NULL ? info->mirrored_error : "none");
 }
 
-static void log_payload(const qr_payload_t *payload, const char *label)
-{
-    static const char hex_digits[] = "0123456789abcdef";
-    char hex[QR_PAYLOAD_MAX_BYTES * 2u + 1u];
-    char text[QR_PAYLOAD_MAX_BYTES * 4u + 1u];
-    size_t text_length = 0;
-    for (size_t i = 0; i < payload->length; ++i) {
-        const uint8_t byte = payload->bytes[i];
-        hex[2u * i] = hex_digits[byte >> 4];
-        hex[2u * i + 1u] = hex_digits[byte & 15u];
-        if (byte == '\\' || byte == '"') {
-            text[text_length++] = '\\';
-            text[text_length++] = (char)byte;
-        } else if (byte >= 32u && byte <= 126u) {
-            text[text_length++] = (char)byte;
-        } else {
-            text[text_length++] = '\\';
-            text[text_length++] = 'x';
-            text[text_length++] = hex_digits[byte >> 4];
-            text[text_length++] = hex_digits[byte & 15u];
-        }
-    }
-    hex[2u * payload->length] = '\0';
-    text[text_length] = '\0';
-    /* Send complete lines instead of many tiny USB writes. */
-    printf("[QR] %s: bytes=%u eci=%lu\n[QR] payload_hex=%s\n[QR] text=\"%s\"\n",
-           label, (unsigned)payload->length, (unsigned long)payload->eci, hex, text);
-}
-
-static void report_last_result(void)
-{
-    const uint64_t now = time_us_64();
-    if (!have_last_payload || now < next_result_report) {
-        return;
-    }
-    printf("[QR] last success age=%lus\n",
-           (unsigned long)((now - last_received_at) / 1000000u));
-    log_payload(&last_payload, "last result");
-    next_result_report = now + 5000000u;
-}
-
-static void show_echo(uint8_t *frame, const qr_payload_t *payload)
-{
-    /* The pending capture has been drained before reusing this buffer. */
-    if (!qr_render_rgb565_be(&response_symbol, frame, CAMERA_FRAME_BYTES,
-                             LCD_WIDTH, LCD_HEIGHT)) {
-        printf("[QR] render failed; returning to scanner\n");
-        return;
-    }
-    lcd_display_rgb565_be(frame, CAMERA_FRAME_BYTES);
-    lcd_draw_text(10, 8, "QR ECHO / TEST", 1, LCD_BLACK, LCD_WHITE);
-    char label[22];
-    snprintf(label, sizeof(label), "%u BYTES ECI=%lu", (unsigned)payload->length,
-             (unsigned long)payload->eci);
-    lcd_draw_text(10, 280, label, 1, LCD_BLACK, LCD_WHITE);
-    printf("[QR] echo ready: original payload bytes, hold=%us; RESET also rescans\n",
-           QR_ECHO_HOLD_SECONDS);
-
-    const absolute_time_t deadline = make_timeout_time_ms(QR_ECHO_HOLD_SECONDS * 1000u);
-    unsigned last_seconds = 0;
-    while (!time_reached(deadline)) {
-        const int64_t remaining_us = absolute_time_diff_us(get_absolute_time(), deadline);
-        const unsigned seconds = remaining_us > 0
-            ? (unsigned)((remaining_us + 999999) / 1000000) : 0;
-        if (seconds != last_seconds) {
-            snprintf(label, sizeof(label), "RESCAN IN %us", seconds);
-            lcd_fill_rect(0, 300, LCD_WIDTH, 20, LCD_WHITE);
-            lcd_draw_text(10, 302, label, 1, LCD_BLACK, LCD_WHITE);
-            last_seconds = seconds;
-            report_last_result();
-        }
-        sleep_ms(20);
-    }
-    printf("[QR] resuming scanner\n");
-}
-
 static const char *prepare_ur_response(bool *evm)
 {
     *evm = false;
-    if (strcmp(ur_message.type, "bytes") == 0) {
-        const uint8_t *bytes;
-        size_t size;
-        return cw_cbor_unwrap_bytes(ur_message.cbor, ur_message.length, &bytes, &size)
-            ? NULL : "UR BYTES INVALID";
-    }
+    if (!signing_account) return "CREATE ACCOUNT FIRST";
     if (strcmp(ur_message.type, "eth-sign-request") != 0) return "UR TYPE UNSUPPORTED";
     const char *error = evm_parse_request(ur_message.cbor, ur_message.length, &evm_request);
     if (error) return error;
@@ -237,7 +180,7 @@ static evm_decision_t show_evm_review(uint8_t *frame)
     evm_uint256_decimal(evm_request.max_total_fee, fee);
     printf("[EVM] %s request_id=%s chain_id=%" PRIu64 " nonce=%" PRIu64 "\n",
            evm_request.signing ? "REVIEW TO SIGN" : "REVIEW ONLY", uuid, evm_request.chain_id, evm_request.nonce);
-    printf("[EVM] to=0x%s value_wei=%s gas_limit=%" PRIu32 "\n", address, value, evm_request.gas_limit);
+    printf("[EVM] recipient=0x%s amount_base_units=%s gas_limit=%" PRIu32 "\n", address, value, evm_request.gas_limit);
     printf("[EVM] max_fee_per_gas=%" PRIu64 " priority_fee_per_gas=%" PRIu64 " max_total_fee_wei=%s\n",
            evm_request.max_fee_per_gas, evm_request.priority_fee_per_gas, fee);
     printf("[EVM] path=m/44'/60'/0'/0/0; sender=%s\n", evm_request.signing ? "VERIFIED" : "UNVERIFIED / NO KEY");
@@ -279,7 +222,7 @@ touch_error:
     return EVM_PENDING;
 }
 
-static void show_ur_echo(uint8_t *frame, bool evm)
+static void show_signature_response(uint8_t *frame, bool evm)
 {
     evm_decision_t decision = EVM_PENDING;
     bool signed_response = false;
@@ -299,9 +242,9 @@ static void show_ur_echo(uint8_t *frame, bool evm)
         return;
     }
     printf("[UR] response ready: type=%s cbor=%u parts=%u interval=%ums hold=%us; %s\n",
-           ur_message.type, (unsigned)ur_message.length, cw_ur_tx_count(), UR_FRAME_MS, UR_ECHO_HOLD_SECONDS,
+           ur_message.type, (unsigned)ur_message.length, cw_ur_tx_count(), UR_FRAME_MS, SIGNATURE_HOLD_SECONDS,
            signed_response ? "SIGNED / NOT BROADCAST" : "NOT A SIGNATURE");
-    const uint64_t end = time_us_64() + UR_ECHO_HOLD_SECONDS * 1000000ull;
+    const uint64_t end = time_us_64() + SIGNATURE_HOLD_SECONDS * 1000000ull;
     unsigned number = 0;
     while (time_us_64() < end) {
         const uint64_t start = time_us_64();
@@ -314,10 +257,10 @@ static void show_ur_echo(uint8_t *frame, bool evm)
         ++number;
         snprintf(label, sizeof(label), "FRAME %u %us", number,
                  (unsigned)((end - start + 999999u) / 1000000u));
-        scan_preview_compose(frame, CAMERA_FRAME_BYTES, signed_response ? "SIGNED / SEPOLIA" : evm ?
-            (decision == EVM_CONFIRMED ? "CONFIRMED / NO SIGN" : "REJECTED / NO SIGN") : "UR ECHO / TEST", label);
+        scan_preview_compose(frame, CAMERA_FRAME_BYTES, signed_response ? "SIGNED / EVM" : evm ?
+            (decision == EVM_CONFIRMED ? "CONFIRMED / NO SIGN" : "REJECTED / NO SIGN") : "SIGN REQUEST", label);
         lcd_display_rgb565_be(frame, CAMERA_FRAME_BYTES);
-        if (number % 12u == 1u) printf("[UR] echo frame=%u arena_peak=%u/%u\n", number,
+        if (number % 12u == 1u) printf("[UR] response frame=%u arena_peak=%u/%u\n", number,
             (unsigned)cw_ur_memory_peak(), CW_UR_ARENA_BYTES);
         while (time_us_64() - start < UR_FRAME_MS * 1000u) sleep_ms(10);
     }
@@ -329,9 +272,13 @@ int main(void)
 {
     stdio_init_all();
     lcd_init();
-    printf("[CamWallet] SEPOLIA SIGNER V1 / RAM ACCOUNT\n");
+    printf("[CamWallet] EVM SIGNER V3 / FLASH ACCOUNT\n");
     touch_ready = touch_init();
     setup_test_account();
+    if (!signing_account) {
+        printf("[Wallet] no usable account; stopped\n");
+        while (true) sleep_ms(1000);
+    }
     printf("[UR] cUR ready: part=%u message=%u fragments=%u arena=%u timeout=%ums\n",
            CW_UR_PART_MAX, CW_UR_MESSAGE_MAX, CW_UR_SEQUENCE_MAX, CW_UR_ARENA_BYTES, CW_UR_TIMEOUT_MS);
     printf("[LCD] preview: composed status bars, one frame transfer\n");
@@ -347,7 +294,7 @@ int main(void)
         }
     }
     printf("[QR] scanner ready: %ux%u gray8, max_payload=%u, response=%us\n",
-           CAMERA_WIDTH, CAMERA_HEIGHT, QR_PAYLOAD_MAX_BYTES, QR_ECHO_HOLD_SECONDS);
+           CAMERA_WIDTH, CAMERA_HEIGHT, QR_PAYLOAD_MAX_BYTES, SIGNATURE_HOLD_SECONDS);
 
     uint16_t chip_id = 0;
     if (!camera_init(&chip_id)) {
@@ -436,7 +383,7 @@ int main(void)
                 if (!error) {
                     if (!camera_capture_wait(2000, NULL)) printf("[Camera] drain before UR: %s\n", camera_last_error());
                     capture_running = false;
-                    show_ur_echo(camera_frames[display_index], evm);
+                    show_signature_response(camera_frames[display_index], evm);
                     hint = "SCAN QR"; hint_until = 0; showing_error = false;
                     window_frames = 0; last_report = time_us_64();
                     continue;
@@ -449,42 +396,13 @@ int main(void)
                 next_rejection_log = time_us_64() + 1000000u;
             }
         }
-        if (scan_status == QR_SCAN_OK && !is_ur && !cw_ur_active()) {
-            last_payload = received_payload;
-            have_last_payload = true;
-            last_received_at = time_us_64();
-            next_result_report = last_received_at + 5000000u;
-            /* Decoding and screen encoding are separate results. Always report
-             * the decoded bytes even if building the response should fail.
-             */
-            log_payload(&received_payload, "received");
-        }
-        if (scan_status == QR_SCAN_OK && !is_ur && !cw_ur_active()
-            && qr_encode_payload(&received_payload, &response_symbol)) {
-            /* Finish (or timeout/abort) the outstanding DMA before the response
-             * screen reuses a camera buffer and pauses the capture loop.
-             */
-            if (!camera_capture_wait(2000, NULL)) {
-                printf("[Camera] capture drained with error before echo: %s\n",
-                       camera_last_error());
-            }
-            capture_running = false;
-            show_echo(camera_frames[display_index], &received_payload);
-            hint = "SCAN QR";
-            hint_until = 0;
-            showing_error = false;
-            window_frames = 0;
-            last_report = time_us_64();
-            continue;
-        }
-
         const uint64_t hint_now = time_us_64();
         if (is_ur || cw_ur_active()) {
             /* Do not echo individual UR fragments or interrupt an active UR
              * collection with an unrelated plain-text QR. */
             if (!is_ur && hint_now >= hint_until) hint = "UR RECEIVING";
         } else if (scan_status != QR_SCAN_NONE) {
-            hint = scan_status == QR_SCAN_OK ? "QR ENCODE ERROR" : scan_hint(scan_status);
+            hint = scan_status == QR_SCAN_OK ? "SCAN SIGN REQUEST" : scan_hint(scan_status);
             hint_until = hint_now + 2000000u;
             if (hint_now >= next_rejection_log) {
                 printf("[QR] rejected: %s; no partial payload returned\n", hint);
@@ -525,10 +443,6 @@ int main(void)
                    (unsigned long)(decode_us / 1000u),
                    (unsigned long)(camera_sensor_period_us() / 1000u));
             log_scan_info(scan_status, &scan_info);
-            if (!have_last_payload) {
-                printf("[QR] no successful decode yet\n");
-            }
-            report_last_result();
             last_report = now;
             window_frames = 0;
         }

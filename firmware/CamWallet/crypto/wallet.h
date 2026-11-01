@@ -1,7 +1,6 @@
 #ifndef CAMWALLET_WALLET_H
 #define CAMWALLET_WALLET_H
 #include "evm_request.h"
-#define WALLET_CHAIN_ID 11155111u
 #define WALLET_SIGNATURE_CBOR_SIZE 89u
 /* One RAM-only account, m/44'/60'/0'/0/0. Seed/blinding must come from entropy.
  * Caller wipes both after use. No export of secret material, no persistence. */

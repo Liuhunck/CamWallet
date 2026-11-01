@@ -73,7 +73,7 @@ bool wallet_address(uint8_t out[20])
 const char *wallet_check(const evm_request_t *r)
 {
     if (!ready || !r) return "NO ACCOUNT";
-    if (r->chain_id != WALLET_CHAIN_ID) return "SEPOLIA ONLY";
+    if (!evm_chain_name(r->chain_id)) return "CHAIN UNSUPPORTED";
     if (!r->has_address || memcmp(r->address, address, 20)) return "SENDER MISMATCH";
     if (r->has_fingerprint && r->fingerprint != fingerprint) return "FINGERPRINT MISMATCH";
     return NULL;

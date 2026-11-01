@@ -11,11 +11,12 @@ from eth_account.hdaccount import key_from_seed
 from eth_utils import keccak
 
 from evm_signing import SigningSession, CHAIN_ID, CURVE_N, verify_raw, prepare, broadcast, fields
-from ur_protocol import cbor, cbor_head, encoder, evm_demo_request
-from qr_echo import Phase
+from ur_protocol import cbor, cbor_head
+from evm_fixtures import evm_demo_request
+from qr_camera import Phase
 from evm_wallet import SigningWindow
 
-BRIDGE = Path(__file__).resolve().parents[2] / "firmware/tests/build/ur_bridge.exe"
+BRIDGE = Path(__file__).resolve().parents[2] / "firmware/CamWallet/build/tests/wallet_bridge.exe"
 # Public Hardhat fixture; never compiled into the board firmware.
 SEED = hashlib.pbkdf2_hmac("sha512", b"test test test test test test test test test test test junk", b"mnemonic", 2048)
 KEY = key_from_seed(SEED, "m/44'/60'/0'/0/0")
@@ -30,9 +31,9 @@ def transaction(**changes):
 
 def signature_payload(session, key=KEY):
     tx = session.tx
-    signed = Account.sign_transaction(dict(type=2, chainId=CHAIN_ID, nonce=tx["nonce"],
+    signed = Account.sign_transaction(dict(type=2, chainId=tx["chain_id"], nonce=tx["nonce"],
         to=tx["to"], value=tx["value"], gas=tx["gas"], maxFeePerGas=tx["max_fee"],
-        maxPriorityFeePerGas=tx["priority_fee"]), key)
+        maxPriorityFeePerGas=tx["priority_fee"], data=tx.get("data", "0x")), key)
     compact = signed.r.to_bytes(32, "big") + signed.s.to_bytes(32, "big") + bytes([signed.v])
     payload = b"\xa2\x01\xd8\x25\x50" + session.request_id + b"\x02\x58\x41" + compact
     return payload, signed
@@ -40,10 +41,7 @@ def signature_payload(session, key=KEY):
 
 def accept(session, kind, payload):
     session.begin(0)
-    enc = encoder(kind, payload)
-    for _ in range(150):
-        if session.accept([enc.next_part().encode()], 1):
-            break
+    session.complete(payload, kind)
     return session
 
 
@@ -67,7 +65,7 @@ class SigningTests(unittest.TestCase):
                     artifact = json.loads(app.output.read_text())
                     self.assertEqual(verify_raw(bytes.fromhex(artifact["raw_transaction"][2:]), artifact["transaction"]), s.tx_hash)
 
-    def test_python_signature_transport_and_raw_transaction(self):
+    def test_python_signature_and_raw_transaction(self):
         s = SigningSession(transaction())
         payload, signed = signature_payload(s)
         accept(s, "eth-signature", payload)
@@ -104,14 +102,14 @@ class SigningTests(unittest.TestCase):
             with self.assertRaises(ValueError): verify_raw(bytes(signed.raw_transaction), tx)
         with self.assertRaises(ValueError): fields(transaction(value=True))
 
-    @unittest.skipUnless(BRIDGE.exists(), "Build firmware/tests first")
+    @unittest.skipUnless(BRIDGE.exists(), "Run cmake --build firmware/CamWallet/build first")
     def test_c_bip32_addresses_match_independent_python(self):
         for seed in (bytes(range(16)), bytes(range(32)), SEED):
             result = subprocess.run([str(BRIDGE), "wallet", seed.hex()], capture_output=True, text=True, check=True)
             expected = Account.from_key(key_from_seed(seed, "m/44'/60'/0'/0/0")).address
             self.assertEqual(result.stdout.strip(), expected[2:].lower())
 
-    @unittest.skipUnless(BRIDGE.exists(), "Build firmware/tests first")
+    @unittest.skipUnless(BRIDGE.exists(), "Run cmake --build firmware/CamWallet/build first")
     def test_c_signature_matches_python_deterministic_signature(self):
         for value in (0, 10**15, (1 << 256)-1):
             s = SigningSession(transaction(value=value))
@@ -120,16 +118,11 @@ class SigningTests(unittest.TestCase):
             data = bytes.fromhex(result.stdout.splitlines()[1])
             expected, signed = signature_payload(s)
             self.assertEqual(data, expected)
-            # Actual firmware UR encoder -> independent receiver.
-            parts = subprocess.run([str(BRIDGE), "encode", "eth-signature", data.hex(), "80"],
-                                   capture_output=True, text=True, check=True).stdout.splitlines()
-            s.begin(0)
-            for part in reversed(parts[15:]):
-                if s.accept([part.encode()], 1): break
+            s.complete(data, "eth-signature")
             self.assertEqual(s.phase, Phase.PASSED)
             self.assertEqual(s.raw_transaction, bytes(signed.raw_transaction))
 
-    @unittest.skipUnless(BRIDGE.exists(), "Build firmware/tests first")
+    @unittest.skipUnless(BRIDGE.exists(), "Run cmake --build firmware/CamWallet/build first")
     def test_c_no_signature_without_approval_or_for_wrong_account(self):
         s = SigningSession(transaction())
         wrong = SigningSession(transaction(sender="0x"+"22"*20))

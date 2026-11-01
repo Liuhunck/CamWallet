@@ -1,17 +1,12 @@
-"""Two-stage camera QR echo test for the CamWallet prototype."""
+"""Shared camera and QR window for offline signing."""
 
 from __future__ import annotations
 
-import argparse
 import math
 import queue
-import secrets
-import sys
 import threading
 import time
-from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 
 
 MAX_PAYLOAD_BYTES = 128
@@ -27,64 +22,16 @@ class Phase(str, Enum):
     ERROR = "ERROR"
 
 
-def new_payload() -> bytes:
-    return f"CamWallet:echo:{secrets.token_hex(8)}".encode("ascii")
-
-
 def preview(data: bytes) -> str:
     value = repr(data[:MAX_PAYLOAD_BYTES].decode("utf-8", errors="backslashreplace"))
     return value + (" …（仅显示前128字节）" if len(data) > MAX_PAYLOAD_BYTES else "")
 
 
-@dataclass
-class EchoSession:
-    expected: bytes
-    timeout: float = 30.0
-    phase: Phase = field(default=Phase.REQUEST, init=False)
-    received: tuple[bytes, ...] = field(default=(), init=False)
-    detail: str = field(default="", init=False)
-    deadline: float | None = field(default=None, init=False)
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.expected, bytes) or not 1 <= len(self.expected) <= MAX_PAYLOAD_BYTES:
-            raise ValueError("测试内容必须为1–128字节；中文按UTF-8字节数计算。")
-        if not math.isfinite(self.timeout) or not 0 < self.timeout <= 300:
-            raise ValueError("读取超时必须大于0且不超过300秒。")
-
-    def begin(self, now: float) -> None:
-        if self.phase != Phase.REQUEST:
-            raise ValueError("请先开始新一轮测试。")
-        self.deadline = now + self.timeout
-        self.phase = Phase.RECEIVING
-
-    def expire(self, now: float) -> bool:
-        if self.phase == Phase.RECEIVING and self.deadline is not None and now >= self.deadline:
-            self.phase = Phase.TIMEOUT
-            self.detail = "超时：未能读取回传二维码。请检查对焦、距离，或开始新一轮。"
-            return True
-        return False
-
-    def accept(self, payloads: list[bytes], now: float) -> bool:
-        self.expire(now)
-        if self.phase != Phase.RECEIVING or not payloads:
-            return False
-        self.received = tuple(payloads)
-        if len(payloads) != 1:
-            self.phase = Phase.FAILED
-            self.detail = "FAIL：画面中有多个二维码，请只保留板端回传码。"
-        elif payloads[0] == self.expected:
-            self.phase = Phase.PASSED
-            self.detail = f"PASS：收到的{len(self.expected)}字节与本轮发送内容完全一致。"
-        else:
-            self.phase = Phase.FAILED
-            self.detail = f"FAIL：内容不一致（发送{len(self.expected)}字节，收到{len(payloads[0])}字节）。"
-        return True
-
-
 def make_request_image(payload: bytes):
     import qrcode
 
-    EchoSession(payload)  # Enforce the board's byte limit before rendering.
+    if not isinstance(payload, bytes) or not 1 <= len(payload) <= MAX_PAYLOAD_BYTES:
+        raise ValueError("二维码分片长度必须为1–128字节。")
     code = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=1, border=4)
     code.add_data(payload, optimize=0)
     code.make(fit=True)
@@ -165,7 +112,7 @@ class CameraWorker(threading.Thread):
             self.events.put(("stopped", None))
 
 
-class EchoWindow:
+class CameraWindow:
     def __init__(self, root, args: argparse.Namespace) -> None:
         import tkinter as tk
         from tkinter import ttk
@@ -173,12 +120,11 @@ class EchoWindow:
         self.root = root
         self.args = args
         self.worker: CameraWorker | None = None
-        self.session: EchoSession
         self.last_frame = None
         self.request_image = None
         self.photo = None
         self.closed = False
-        root.title("CamWallet 二维码回传测试")
+        root.title("CamWallet 离线签名")
         width = min(900, root.winfo_screenwidth() - 60)
         height = min(820, root.winfo_screenheight() - 80)
         root.geometry(f"{width}x{height}")
@@ -186,7 +132,7 @@ class EchoWindow:
         root.protocol("WM_DELETE_WINDOW", self.close)
         body = ttk.Frame(root, padding=12)
         body.pack(fill="both", expand=True)
-        ttk.Label(body, text="CamWallet 二维码回传测试", font=("Microsoft YaHei UI", 16)).pack(anchor="w")
+        ttk.Label(body, text="CamWallet 离线签名", font=("Microsoft YaHei UI", 16)).pack(anchor="w")
         self.status = ttk.Label(body, wraplength=800, font=("Microsoft YaHei UI", 12))
         self.status.pack(anchor="w", pady=(10, 4))
         self.instructions = ttk.Label(body, wraplength=800)
@@ -216,40 +162,11 @@ class EchoWindow:
         self.new_round()
         self.root.after(50, self.poll)
 
-    def new_round(self) -> None:
-        if self.worker is not None and self.worker.is_alive():
-            return
-        self.worker = None
-        expected = self.args.text.encode("utf-8") if self.args.text is not None else new_payload()
-        self.session = EchoSession(expected, self.args.timeout)
-        self.request_image = make_request_image(expected)
-        self.last_frame = None
-        self.expected_text.set(preview(expected))
-        self.actual_text.set("尚未读取回传码")
-        self.status.configure(text="第1步：让板端摄像头扫描下面的请求码")
-        self.instructions.configure(text="等板子显示 QR ECHO / TEST 后，立即点击“开始读取”或按空格，再把板端屏幕对准电脑摄像头。")
-        print(f"REQUEST bytes={len(expected)} text={preview(expected)}", flush=True)
-        self.redraw()
+    def new_round(self):
+        raise NotImplementedError
 
-    def start_receiving(self) -> None:
-        if self.session.phase != Phase.REQUEST or (self.worker is not None and self.worker.is_alive()):
-            return
-        try:
-            index = int(self.camera_index.get())
-            if index < 0:
-                raise ValueError
-        except ValueError:
-            self.status.configure(text="摄像头编号请填写0或更大的整数。")
-            return
-        self.session.begin(time.monotonic())
-        self.status.configure(text="第2步：读取板端屏幕上的回传码")
-        self.instructions.configure(text="请求码已隐藏。请只让板端回传码进入电脑摄像头画面；完整白边和定位方块都要可见。")
-        self.redraw()
-        # Paint away the outgoing QR before opening the camera. Otherwise the
-        # webcam could read our own request and falsely report an optical PASS.
-        self.root.update_idletasks()
-        self.worker = CameraWorker(index, self.args.backend)
-        self.worker.start()
+    def start_receiving(self):
+        raise NotImplementedError
 
     def cancel(self) -> None:
         if self.session.phase == Phase.RECEIVING:
@@ -261,7 +178,7 @@ class EchoWindow:
         if self.worker is not None:
             self.worker.stop()
         self.status.configure(text=self.session.detail)
-        self.instructions.configure(text="本轮结束。点击“新一轮”重测；板子保持回传码30秒，等待其恢复扫码或按一下RESET。")
+        self.instructions.configure(text="本轮结束。保持板端供电，等待恢复扫码后可重新签名。")
         if self.session.received:
             self.actual_text.set("收到：" + " | ".join(preview(value) for value in self.session.received))
         else:
@@ -335,53 +252,3 @@ class EchoWindow:
             self.worker.stop()
             self.worker.join(timeout=1)
         self.root.destroy()
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="CamWallet：显示请求二维码，读取板端回传并逐字节比较。")
-    parser.add_argument("--camera", type=int, default=0, help="电脑摄像头编号，默认0")
-    parser.add_argument("--backend", choices=("auto", "dshow", "msmf"), default="auto", help="OpenCV摄像头后端")
-    parser.add_argument("--timeout", type=float, default=30, help="读取超时秒数，默认30")
-    parser.add_argument("--text", help="固定UTF-8测试文本；默认每轮生成新的随机测试内容")
-    parser.add_argument("--self-test", action="store_true", help="运行软件测试，不打开窗口或摄像头")
-    args = parser.parse_args(argv)
-    if args.camera < 0:
-        parser.error("摄像头编号不能为负数。")
-    try:
-        EchoSession(args.text.encode("utf-8") if args.text is not None else new_payload(), args.timeout)
-    except (ValueError, UnicodeError) as error:
-        parser.error(str(error))
-    try:
-        import cv2  # noqa: F401
-        import qrcode  # noqa: F401
-        import zxingcpp  # noqa: F401
-        from PIL import ImageTk  # noqa: F401
-    except ImportError as error:
-        print(f"缺少运行依赖：{error}。请使用 companion/.venv 的 Python，并安装 requirements.txt。", file=sys.stderr)
-        return 2
-    if args.self_test:
-        import unittest
-
-        tests = unittest.defaultTestLoader.discover(str(Path(__file__).parent / "tests"))
-        result = unittest.TextTestRunner(verbosity=2).run(tests)
-        print("软件测试不代表实物摄像头回传验收。")
-        return 0 if result.wasSuccessful() else 1
-    try:
-        import tkinter as tk
-    except ImportError as error:
-        print(f"缺少Tk支持：{error}。请使用带Tk的桌面Python运行。", file=sys.stderr)
-        return 2
-    try:
-        root = tk.Tk()
-        app = EchoWindow(root, args)
-        root.mainloop()
-    except tk.TclError as error:
-        print(f"无法打开桌面窗口：{error}。请使用带Tk支持的桌面Python运行。", file=sys.stderr)
-        return 2
-    if app.session.phase == Phase.PASSED:
-        return 0
-    return 130 if app.session.phase in (Phase.REQUEST, Phase.RECEIVING, Phase.CANCELLED) else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -77,19 +77,20 @@ void evm_review_lines(const evm_request_t *r, unsigned page,
 {
     char text[100], digits[79];
     memset(rows, 0, REVIEW_ROWS * (REVIEW_COLUMNS + 1));
-    const bool eth = r->chain_id == 1 || r->chain_id == 11155111;
+    const char *chain_name = evm_chain_name(r->chain_id);
+    const bool eth = chain_name != NULL;
+    const bool l2 = r->chain_id == 8453 || r->chain_id == 84532;
     switch (page) {
     case 0:
-        split(rows, 0, "NATIVE TRANSFER");
-        split(rows, 2, r->chain_id == 1 ? "Ethereum mainnet" :
-              r->chain_id == 11155111 ? "Sepolia / TEST ETH" : "UNKNOWN NETWORK");
+        split(rows, 0, r->erc20 ? "ERC20 TRANSFER" : "NATIVE TRANSFER");
+        split(rows, 2, chain_name ? chain_name : "UNKNOWN NETWORK");
         split(rows, 3, "CHAIN ID:");
         snprintf(text, sizeof(text), "%" PRIu64, r->chain_id); split(rows, 4, text);
         split(rows, 6, "NONCE:");
         snprintf(text, sizeof(text), "%" PRIu64, r->nonce); split(rows, 7, text);
         split(rows, 9, "TYPE 2 / EIP-1559");
-        split(rows, 10, "NO DATA / NO ACCESS");
-        split(rows, 11, r->signing ? "SEPOLIA SIGNING" : "REVIEW ONLY / NO SIGN");
+        split(rows, 10, r->erc20 ? "TRANSFER / NO ACCESS" : "NO DATA / NO ACCESS");
+        split(rows, 11, r->signing ? "TRANSACTION SIGNING" : "REVIEW ONLY / NO SIGN");
         break;
     case 1:
         split(rows, 0, "RECIPIENT (FULL):");
@@ -101,6 +102,14 @@ void evm_review_lines(const evm_request_t *r, unsigned page,
         split(rows, 10, r->signing ? "DEVICE KEY VERIFIED" : "NO KEY LOADED");
         break;
     case 2:
+        if (r->erc20) {
+            split(rows, 0, "TOKEN BASE UNITS:");
+            evm_uint256_decimal(r->value, digits); split(rows, 1, digits);
+            split(rows, 6, "TOKEN CONTRACT:");
+            strcpy(text, "0x"); evm_hex(r->contract, 20, text + 2); split(rows, 7, text);
+            split(rows, 11, "CHECK TOKEN + UNITS");
+            break;
+        }
         split(rows, 0, eth ? "AMOUNT (WEI):" : "AMOUNT (BASE UNITS):");
         evm_uint256_decimal(r->value, digits); split(rows, 1, digits);
         if (eth) {
@@ -122,7 +131,7 @@ void evm_review_lines(const evm_request_t *r, unsigned page,
         }
         break;
     case 3:
-        split(rows, 0, eth ? "MAX FEE (WEI):" : "MAX FEE BASE UNITS:");
+        split(rows, 0, l2 ? "EXEC FEE CAP (WEI):" : eth ? "MAX FEE (WEI):" : "MAX FEE BASE UNITS:");
         evm_uint256_decimal(r->max_total_fee, text); split(rows, 1, text);
         split(rows, 3, "GAS LIMIT:");
         snprintf(text, sizeof(text), "%" PRIu32, r->gas_limit); split(rows, 4, text);
@@ -131,7 +140,7 @@ void evm_review_lines(const evm_request_t *r, unsigned page,
         split(rows, 7, "PRIORITY FEE / GAS:");
         snprintf(text, sizeof(text), "%" PRIu64, r->priority_fee_per_gas); split(rows, 8, text);
         split(rows, 10, "PER GAS: BASE UNITS");
-        split(rows, 11, "CAP, NOT ACTUAL FEE");
+        split(rows, 11, l2 ? "L1/OP FEES EXTRA" : "CAP, NOT ACTUAL FEE");
         break;
     case 4:
         split(rows, 0, r->signing ? "SIGN THIS TRANSFER?" : "CONFIRM THIS REVIEW?");
@@ -139,7 +148,7 @@ void evm_review_lines(const evm_request_t *r, unsigned page,
         evm_hex(r->request_id, 16, text); split(rows, 3, text);
         split(rows, 6, "CONFIRM / REJECT");
         split(rows, 7, r->signing ? "CONFIRM WILL SIGN" : "RETURNS A RECEIPT");
-        split(rows, 9, r->signing ? "SEPOLIA ONLY" : "NO SIGNATURE");
+        split(rows, 9, r->signing && chain_name ? chain_name : "NO SIGNATURE");
         split(rows, 10, "NO BROADCAST");
         if (!eth) split(rows, 11, "UNKNOWN NETWORK");
         break;
