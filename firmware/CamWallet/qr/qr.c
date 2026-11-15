@@ -125,7 +125,7 @@ qr_scan_status_t qr_scan_rgb565_be(const uint8_t *pixels, size_t size,
             rejected = QR_SCAN_EMPTY;
             continue;
         }
-        if ((size_t)scanned_data.payload_len > QR_PAYLOAD_MAX_BYTES) {
+        if ((size_t)scanned_data.payload_len > QR_SCAN_PAYLOAD_MAX_BYTES) {
             rejected = QR_SCAN_TOO_LONG;
             continue;
         }
@@ -149,12 +149,12 @@ bool qr_encode_payload(const qr_payload_t *payload, qr_symbol_t *symbol)
     }
     memset(symbol, 0, sizeof(*symbol));
     if (payload == NULL || payload->length == 0
-        || payload->length > QR_PAYLOAD_MAX_BYTES || !supported_eci(payload->eci)) {
+        || payload->length > QR_ENCODE_PAYLOAD_MAX_BYTES || !supported_eci(payload->eci)) {
         return false;
     }
 
     uint8_t work[sizeof(symbol->modules)];
-    uint8_t byte_segment[QR_PAYLOAD_MAX_BYTES];
+    uint8_t byte_segment[QR_ENCODE_PAYLOAD_MAX_BYTES];
     uint8_t eci_segment[3];
     struct qrcodegen_Segment segments[2];
     size_t count = 0;
@@ -171,7 +171,7 @@ bool qr_encode_payload(const qr_payload_t *payload, qr_symbol_t *symbol)
 
 bool qr_encode_ur(const char *text, qr_symbol_t *symbol)
 {
-    if (!text || !symbol || strlen(text) > QR_PAYLOAD_MAX_BYTES
+    if (!text || !symbol || strlen(text) > QR_ENCODE_PAYLOAD_MAX_BYTES
         || strncmp(text, "UR:", 3) != 0 || !qrcodegen_isAlphanumeric(text)) return false;
     uint8_t work[sizeof(symbol->modules)];
     return qrcodegen_encodeText(text, work, symbol->modules, qrcodegen_Ecc_MEDIUM,

@@ -39,9 +39,9 @@ cw_ur_status_t cw_ur_receive(const uint8_t *data, size_t length, uint64_t now_ms
                             cw_ur_message_t *out)
 {
     if (out) out->length = 0;
-    if (!out || !cw_ur_is_part(data, length) || length > CW_UR_PART_MAX || encoder)
+    if (!out || !cw_ur_is_part(data, length) || length > CW_UR_RX_PART_MAX || encoder)
         return CW_UR_REJECTED;
-    char part[CW_UR_PART_MAX + 1u];
+    char part[CW_UR_RX_PART_MAX + 1u];
     unsigned slashes = 0;
     size_t type_end = 0;
     for (size_t i = 0; i < length; ++i) {
@@ -106,12 +106,12 @@ bool cw_ur_tx_begin(const char *type, const uint8_t *cbor, size_t length)
                              length < 10 ? length : 10);
     return encoder != NULL;
 }
-bool cw_ur_tx_next(char out[CW_UR_PART_MAX + 1u])
+bool cw_ur_tx_next(char out[CW_UR_TX_PART_MAX + 1u])
 {
     char *part = NULL;
     if (!out || !encoder || !ur_encoder_next_part(encoder, &part)) return false;
     const size_t length = strlen(part);
-    bool ok = length <= CW_UR_PART_MAX;
+    bool ok = length <= CW_UR_TX_PART_MAX;
     if (ok) memcpy(out, part, length + 1u);
     cw_ur_free(part);
     return ok;

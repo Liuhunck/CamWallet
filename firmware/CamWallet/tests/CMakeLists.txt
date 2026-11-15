@@ -36,6 +36,13 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME evm_review COMMAND evm_review_test)
 
+add_executable(keystone_ur_test keystone_ur_test.c)
+target_link_libraries(keystone_ur_test PRIVATE camwallet_transport)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(keystone_ur_test PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME keystone_ur COMMAND keystone_ur_test)
+
 # Host-only C/Python bridge for signing, parsing and review validation.
 add_executable(wallet_bridge wallet_bridge.c ../ui/evm_review.c)
 target_include_directories(wallet_bridge PRIVATE ..)

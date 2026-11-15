@@ -25,7 +25,7 @@ C:\Users\liuhu\Desktop\github\CamWallet\firmware\CamWallet
 - `CamWallet/ui/scan_preview.c`、`scan_preview.h`：在已完成的摄像头帧中合成上下状态条，然后一次刷屏，避免预览与文字反复覆盖导致闪动。
 - `CamWallet/drivers/camera.c`、`camera.h`：OV5640 配置、异步启动/等待采集和 VSYNC 帧周期测量。
 - `CamWallet/drivers/camera_capture.pio`：由 Pico SDK 的 pioasm 生成头文件的 DVP 采集程序。
-- `CamWallet/qr/qr.c`、`qr.h`：RGB565 转灰度、quirc 识别、128 字节限制、qrcodegen 编码和二维码绘制。
+- `CamWallet/qr/qr.c`、`qr.h`：RGB565 转灰度、quirc 识别、电脑到板端单码最多512字符、板端输出单帧最多128字符，以及 qrcodegen 编码和二维码绘制。
 - `CamWallet/transport/`：cUR 收发会话、30 秒收集超时、分片/消息上限，以及独立 16 KiB 内存区。
 - `CamWallet/evm/`：ERC-4527 请求 CBOR 和 EIP-1559 原生币转账的只读解析与校验。
 - `CamWallet/third_party/cur/`：固定版本的 cUR 传输层源码，不含 BTC 类型编解码器。
@@ -92,7 +92,11 @@ BOOTSEL 模式用于接收 UF2；运行固件时不要求 RP2350 盘符继续存
 
 ## 5. 创建和加载账户
 
-首次开机显示 CAMWALLET ACCOUNT，点 CREATE 后在板端生成随机种子、派生账户并写入 Flash，读回校验成功才显示 EVM ADDRESS。记录公开地址，轻点底部进入扫码。以后开机自动读取保存的账户，不重新生成密钥。
+首次开机显示 CAMWALLET ACCOUNT，点 CREATE 后在板端生成随机种子、派生账户并写入 Flash，读回校验成功才显示 EVM ADDRESS。以后开机自动读取保存的账户，不重新生成密钥。
+
+EVM ADDRESS 页首先显示普通 `0x` 地址二维码，供 companion 摄像头读取。点左侧 DONE 进入交易扫码；点右侧 KEYSTONE 显示 Keystone 兼容的账户导入动态码。该动态码为 `ur:crypto-hdkey`，只导出 `m/44'/60'/0'` 的扩展公钥、主指纹及 `/0/*` 派生范围，不包含种子或私钥。在插件钱包中选择 Connect Hardware Wallet → Keystone 扫描，选第一个地址，即板端固定签名地址 `m/44'/60'/0'/0/0`；导入完成后轻点板端底部进入交易扫码。
+
+Keystone 兼容钱包对较短的原生代币转账可能生成一个静态 `ur:eth-sign-request`，不会显示动画。该单码的文本长度大于 companion 使用的128字符动态分片；固件接收端因此单独放宽到512字符，板端签名回传仍保持128字符分片。MetaMask 的交易请求可能省略 EIP-4527 的可选 sender 字段：固件此时使用固定路径 `m/44'/60'/0'/0/0` 的当前板端账户，并要求主指纹存在且匹配；协调端提供 sender 时仍要求地址一致。sender 与主指纹同时缺失的请求会被拒绝。板端输出的动态账户码和签名响应每帧停留1秒；签名响应持续显示到用户点击底部 `DONE`。
 
 启动日志为 `[CamWallet] EVM SIGNER V3 / FLASH ACCOUNT`，地址日志为 `[Wallet] EVM address=...`。USB 串口可用 VS Code Serial Monitor，115200 波特率；不输出种子或私钥。
 
@@ -118,7 +122,8 @@ Base 的费用页显示执行费用上限，并提示 L1/运营费另计。账�
 - 本版账户记录及交易签名有软件回归，仍需要烧录后检查断电重启地址一致，并完成真实 Sepolia 上链。
 - `ACCOUNT DATA ERROR`：账户记录损坏/未知，程序不会新建替换；先保留设备状态，不要全片擦除。
 - `CREATE FAILED`：派生或写入读回失败，停止签名。保留串口日志排查。
-- `SENDER MISMATCH`：电脑请求 sender 与当前板端账户不一致。
+- `SENDER MISMATCH`：电脑请求携带了 sender，且它与当前板端账户不一致；未携带 sender 时使用当前板端账户。
+- `ACCOUNT ID MISSING`：请求同时缺少 sender 与主指纹，无法安全确定签名账户。
 - `EVM TRANSFER ONLY`：交易不是所支持的标准转账；approve 等不支持。
 - `TOUCH ERROR`：触摸不可用，本轮不产生签名。
 - `SCAN SIGN REQUEST`：扫描了普通文本二维码；请显示 evm_wallet.py 的签名请求。
@@ -135,6 +140,6 @@ ctest --test-dir firmware/CamWallet/build --output-on-failure
 
 也可以用 `cmake --build firmware/CamWallet/build --target check` 一次完成编译和检查。VS Code 的 `Compile Project` 编译固件和测试，`Run Tests` 编译后运行检查。`tests/` 只存放源码，不需要单独配置或生成 `tests/build/`。
 
-账户记录测试检查同种子重载地址一致、每个字节损坏、部分写入及失败后清零。Python 测试覆盖 C/Python 签名一致、ERC-20 审核字段、畸形调用拒绝、RPC 参数/余额和回执 Transfer 事件。专门验证二维码往返和 UR 传输的测试已删除；保留交易解析、签名、审核、账户存储与 Flash 布局检查。
+账户记录测试检查同种子重载地址一致、每个字节损坏、部分写入及失败后清零；钱包测试还固定验证 Keystone `crypto-hdkey` 中的账户级公钥和链码。`keystone_ur` 检查超过128字符的单帧签名请求能够完整恢复，同时拒绝超过512字符的输入。Python 测试覆盖 C/Python 签名一致、ERC-20 审核字段、畸形调用拒绝、RPC 参数/余额和回执 Transfer 事件。专门验证二维码图像往返的测试已删除；保留协议边界、交易解析、签名、审核、账户存储与 Flash 布局检查。
 
 上述检查已包含 Flash 布局验证：确认 UF2 不覆盖账户扇区，并确认旧的错误容量配置会被编译拒绝。

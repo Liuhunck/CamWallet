@@ -5,7 +5,8 @@
 #include <stdint.h>
 
 #define CW_UR_MESSAGE_MAX 768u
-#define CW_UR_PART_MAX 128u
+#define CW_UR_RX_PART_MAX 512u
+#define CW_UR_TX_PART_MAX 128u
 #define CW_UR_TYPE_MAX 16u
 #define CW_UR_FRAGMENT_BYTES 24u
 #define CW_UR_SEQUENCE_MAX 32u
@@ -33,7 +34,7 @@ unsigned cw_ur_received(void);
 unsigned cw_ur_expected(void);
 const char *cw_ur_status_text(cw_ur_status_t status);
 bool cw_ur_tx_begin(const char *type, const uint8_t *cbor, size_t length);
-bool cw_ur_tx_next(char out[CW_UR_PART_MAX + 1u]);
+bool cw_ur_tx_next(char out[CW_UR_TX_PART_MAX + 1u]);
 unsigned cw_ur_tx_count(void);
 void cw_ur_tx_end(void);
 #endif

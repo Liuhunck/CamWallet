@@ -17,8 +17,7 @@
 #include "crypto/seed_store.h"
 #include "memzero.h"
 
-#define SIGNATURE_HOLD_SECONDS 60u
-#define UR_FRAME_MS 400u
+#define UR_FRAME_MS 1000u
 
 _Static_assert(CAMERA_WIDTH == LCD_WIDTH && CAMERA_HEIGHT == LCD_HEIGHT,
                "Preview dimensions must match the LCD");
@@ -58,6 +57,40 @@ static void account_progress(const char *stage)
            (unsigned long long)(time_us_64() / 1000u));
     /* Give USB a chance to flush before a synchronous operation / flash write. */
     stdio_flush();
+}
+
+static bool show_keystone_account_qr(uint8_t *frame)
+{
+    const size_t size = wallet_keystone_hdkey(ur_message.cbor, sizeof(ur_message.cbor));
+    if (!size || !cw_ur_tx_begin("crypto-hdkey", ur_message.cbor, size)) return false;
+    printf("[Wallet] Keystone sync: type=crypto-hdkey cbor=%u parts=%u path=m/44'/60'/0'/0/*\n",
+           (unsigned)size, cw_ur_tx_count());
+    evm_review_t gate; evm_review_init(&gate);
+    unsigned failures = 0, number = 0;
+    bool ok = false;
+    while (true) {
+        const uint64_t start = time_us_64();
+        char part[CW_UR_TX_PART_MAX + 1u], label[22];
+        if (!cw_ur_tx_next(part) || !qr_encode_ur(part, &response_symbol)
+            || !qr_render_rgb565_be(&response_symbol, frame, CAMERA_FRAME_BYTES, LCD_WIDTH, LCD_HEIGHT)) break;
+        ++number;
+        snprintf(label, sizeof(label), "FRAME %u TAP DONE", number);
+        scan_preview_compose(frame, CAMERA_FRAME_BYTES, "KEYSTONE", label);
+        lcd_display_rgb565_be(frame, CAMERA_FRAME_BYTES);
+        while (time_us_64() - start < UR_FRAME_MS * 1000u) {
+            uint8_t fingers = 0; uint16_t x = 0, y = 0;
+            bool valid = touch_read(&fingers, &x, &y);
+            if (valid) failures = 0;
+            else if (++failures >= 10) goto done;
+            if (evm_review_touch(&gate, valid, fingers, x, y, time_us_64() / 1000u)) {
+                ok = true; goto done;
+            }
+            sleep_ms(20);
+        }
+    }
+done:
+    cw_ur_tx_end();
+    return ok;
 }
 
 static void setup_test_account(void)
@@ -115,9 +148,12 @@ static void setup_test_account(void)
     printf("[Wallet] EVM address=%s path=m/44'/60'/0'/0/0; persistent test account\n", text);
     if (qr_encode_payload(&address_payload, &response_symbol)
         && qr_render_rgb565_be(&response_symbol, camera_frames[0], CAMERA_FRAME_BYTES, LCD_WIDTH, LCD_HEIGHT)) {
-        scan_preview_compose(camera_frames[0], CAMERA_FRAME_BYTES, "EVM ADDRESS", "TAP BOTTOM TO SCAN");
+        scan_preview_compose(camera_frames[0], CAMERA_FRAME_BYTES, "EVM ADDRESS", "DONE < KEYSTONE >");
         lcd_display_rgb565_be(camera_frames[0], CAMERA_FRAME_BYTES);
-        if (account_button() < 0) { wallet_clear(); signing_account = false; }
+        const int choice = account_button();
+        if (choice < 0 || (choice > 0 && !show_keystone_account_qr(camera_frames[0]))) {
+            wallet_clear(); signing_account = false;
+        }
     } else { wallet_clear(); signing_account = false; }
 }
 
@@ -137,7 +173,7 @@ static const char *scan_hint(qr_scan_status_t status)
     case QR_SCAN_NONE: return "NO QR FOUND";
     case QR_SCAN_DECODE_FAILED: return "QR DECODE FAILED";
     case QR_SCAN_OK: return "QR DECODED";
-    case QR_SCAN_TOO_LONG: return "QR OVER 128 BYTES";
+    case QR_SCAN_TOO_LONG: return "QR OVER 512 BYTES";
     case QR_SCAN_UNSUPPORTED: return "QR MODE UNSUPPORTED";
     case QR_SCAN_EMPTY: return "QR IS EMPTY";
     case QR_SCAN_BAD_FRAME: return "QR FRAME ERROR";
@@ -241,29 +277,40 @@ static void show_signature_response(uint8_t *frame, bool evm)
         printf("[UR] response allocation failed\n");
         return;
     }
-    printf("[UR] response ready: type=%s cbor=%u parts=%u interval=%ums hold=%us; %s\n",
-           ur_message.type, (unsigned)ur_message.length, cw_ur_tx_count(), UR_FRAME_MS, SIGNATURE_HOLD_SECONDS,
+    printf("[UR] response ready: type=%s cbor=%u parts=%u interval=%ums hold=until-DONE; %s\n",
+           ur_message.type, (unsigned)ur_message.length, cw_ur_tx_count(), UR_FRAME_MS,
            signed_response ? "SIGNED / NOT BROADCAST" : "NOT A SIGNATURE");
-    const uint64_t end = time_us_64() + SIGNATURE_HOLD_SECONDS * 1000000ull;
-    unsigned number = 0;
-    while (time_us_64() < end) {
+    evm_review_t done_gate; evm_review_init(&done_gate);
+    unsigned number = 0, touch_failures = 0;
+    while (true) {
         const uint64_t start = time_us_64();
-        char part[CW_UR_PART_MAX + 1u], label[22];
+        char part[CW_UR_TX_PART_MAX + 1u];
         if (!cw_ur_tx_next(part) || !qr_encode_ur(part, &response_symbol)
             || !qr_render_rgb565_be(&response_symbol, frame, CAMERA_FRAME_BYTES, LCD_WIDTH, LCD_HEIGHT)) {
             printf("[UR] response encode/render failed\n");
             break;
         }
         ++number;
-        snprintf(label, sizeof(label), "FRAME %u %us", number,
-                 (unsigned)((end - start + 999999u) / 1000000u));
         scan_preview_compose(frame, CAMERA_FRAME_BYTES, signed_response ? "SIGNED / EVM" : evm ?
-            (decision == EVM_CONFIRMED ? "CONFIRMED / NO SIGN" : "REJECTED / NO SIGN") : "SIGN REQUEST", label);
+            (decision == EVM_CONFIRMED ? "CONFIRMED / NO SIGN" : "REJECTED / NO SIGN") : "SIGN REQUEST",
+            "TAP DONE TO CLOSE");
         lcd_display_rgb565_be(frame, CAMERA_FRAME_BYTES);
         if (number % 12u == 1u) printf("[UR] response frame=%u arena_peak=%u/%u\n", number,
             (unsigned)cw_ur_memory_peak(), CW_UR_ARENA_BYTES);
-        while (time_us_64() - start < UR_FRAME_MS * 1000u) sleep_ms(10);
+        while (time_us_64() - start < UR_FRAME_MS * 1000u) {
+            uint8_t fingers = 0; uint16_t x = 0, y = 0;
+            const bool valid = touch_read(&fingers, &x, &y);
+            if (valid) touch_failures = 0;
+            else if (++touch_failures >= 10) {
+                printf("[Touch] response DONE unavailable; closing response\n");
+                goto response_done;
+            }
+            if (evm_review_touch(&done_gate, valid, fingers, x, y,
+                                 time_us_64() / 1000u)) goto response_done;
+            sleep_ms(20);
+        }
     }
+response_done:
     cw_ur_tx_end();
     printf("[UR] resuming scanner; arena_used=%u\n", (unsigned)cw_ur_memory_used());
 }
@@ -279,8 +326,9 @@ int main(void)
         printf("[Wallet] no usable account; stopped\n");
         while (true) sleep_ms(1000);
     }
-    printf("[UR] cUR ready: part=%u message=%u fragments=%u arena=%u timeout=%ums\n",
-           CW_UR_PART_MAX, CW_UR_MESSAGE_MAX, CW_UR_SEQUENCE_MAX, CW_UR_ARENA_BYTES, CW_UR_TIMEOUT_MS);
+    printf("[UR] cUR ready: rx_part=%u tx_part=%u message=%u fragments=%u arena=%u timeout=%ums\n",
+           CW_UR_RX_PART_MAX, CW_UR_TX_PART_MAX, CW_UR_MESSAGE_MAX,
+           CW_UR_SEQUENCE_MAX, CW_UR_ARENA_BYTES, CW_UR_TIMEOUT_MS);
     printf("[LCD] preview: composed status bars, one frame transfer\n");
     lcd_draw_text(21, 32, "CamWallet", 2, LCD_WHITE, LCD_BLACK);
     lcd_draw_text(21, 96, "STARTING CAMERA", 1, LCD_WHITE, LCD_BLACK);
@@ -293,8 +341,8 @@ int main(void)
             sleep_ms(1000);
         }
     }
-    printf("[QR] scanner ready: %ux%u gray8, max_payload=%u, response=%us\n",
-           CAMERA_WIDTH, CAMERA_HEIGHT, QR_PAYLOAD_MAX_BYTES, SIGNATURE_HOLD_SECONDS);
+    printf("[QR] scanner ready: %ux%u gray8, max_payload=%u, response=until-DONE\n",
+           CAMERA_WIDTH, CAMERA_HEIGHT, QR_SCAN_PAYLOAD_MAX_BYTES);
 
     uint16_t chip_id = 0;
     if (!camera_init(&chip_id)) {

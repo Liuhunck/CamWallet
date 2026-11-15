@@ -7,7 +7,8 @@
 
 #include "qrcodegen.h"
 
-#define QR_PAYLOAD_MAX_BYTES 128u
+#define QR_SCAN_PAYLOAD_MAX_BYTES 512u
+#define QR_ENCODE_PAYLOAD_MAX_BYTES 128u
 #define QR_SYMBOL_MAX_VERSION 9
 #define QR_QUIET_ZONE_MODULES 4u
 #define QR_DISPLAY_MARGIN 8u
@@ -18,7 +19,7 @@
 typedef struct {
     size_t length;
     uint32_t eci;
-    uint8_t bytes[QR_PAYLOAD_MAX_BYTES];
+    uint8_t bytes[QR_SCAN_PAYLOAD_MAX_BYTES];
 } qr_payload_t;
 
 typedef struct {

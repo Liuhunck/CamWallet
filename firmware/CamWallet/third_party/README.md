@@ -41,7 +41,8 @@ Their source files are unmodified. Integration and configuration live in `../qr/
 - Compiler limits: `UR_MAX_SEQ_LEN=32`, `UR_MAX_MESSAGE_LEN=768`.
   The forced `cur_memory.h` include redirects **all** upstream malloc/calloc/
   realloc/free calls into a 16 KiB static arena; upstream sources are not patched.
-  The wrapper caps QR text at 128 bytes and output fragments at 24 bytes.
+  The wrapper accepts QR text up to 512 bytes, keeps board output QR text at
+  128 bytes, and uses 24-byte output fragments.
 - cUR knows no EVM business rules. `../evm/` implements the supported ERC-4527
   subset; further chain codecs can use the same transport wrapper.
 
@@ -61,7 +62,8 @@ Their source files are unmodified. Integration and configuration live in `../qr/
 - Commit: `3c6d0b3cefb4e049dc337e82237c9644399716a8`
 - Copied from `c/`: `qrcodegen.c`, `qrcodegen.h`.
 - License: MIT; the complete license is retained in both source headers.
-- CamWallet limits its own output to QR versions 1–9 and a 128-byte payload.
+- CamWallet limits its own output to QR versions 1–9 and a 128-byte payload;
+  scanner input is bounded separately at 512 bytes for Keystone-compatible single-part URs.
 
 ## Waveshare
 

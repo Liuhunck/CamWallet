@@ -141,7 +141,7 @@ if(CAMWALLET_BUILD_TESTS)
     else()
         set(CAMWALLET_HOST_EXE_SUFFIX "")
     endif()
-    foreach(test_name wallet seed_record scan_preview evm_review)
+    foreach(test_name wallet seed_record scan_preview evm_review keystone_ur)
         add_test(NAME ${test_name}
             COMMAND "${CAMWALLET_TEST_BINARY_DIR}/${test_name}_test${CAMWALLET_HOST_EXE_SUFFIX}")
     endforeach()
